@@ -1,81 +1,145 @@
-import os
-import pickle
+"""FastAPI application for Iris classification and inference logging."""
+
 from contextlib import asynccontextmanager
+from typing import Annotated
 
-try:
-    import psycopg
-except ImportError:  # DB driver optional when no DB is used
-    psycopg = None
-from fastapi import FastAPI
-from pydantic import BaseModel, Field
-# Load environment variables from .env file
-from dotenv import load_dotenv
-load_dotenv()
+from fastapi import Depends, FastAPI, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import desc, text
+from sqlalchemy.orm import Session
+from sklearn.datasets import load_iris
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
-DB_URL = os.environ["DATABASE_URL"] if "DATABASE_URL" in os.environ else None
+from database import Base, InferenceRecord, engine, get_db
 
-# Load the trained model created in the notebook
-with open(os.path.join("model", "iris_model.pkl"), "rb") as f:
-    model = pickle.load(f)
+
+# Train a small, deterministic classifier from scikit-learn's built-in Iris data.
+# This keeps the service self-contained: no model download is needed at startup.
+_iris = load_iris()
+_classifier = make_pipeline(
+    StandardScaler(),
+    LogisticRegression(max_iter=500, random_state=42),
+)
+_classifier.fit(_iris.data, _iris.target)
+_CLASS_NAMES = [str(name) for name in _iris.target_names]
+
+
+class IrisFeatures(BaseModel):
+    """Four flower measurements, in centimetres."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sepal_length: float = Field(gt=0, le=10, description="Sepal length in cm")
+    sepal_width: float = Field(gt=0, le=10, description="Sepal width in cm")
+    petal_length: float = Field(gt=0, le=10, description="Petal length in cm")
+    petal_width: float = Field(gt=0, le=10, description="Petal width in cm")
+
+
+class PredictionResponse(BaseModel):
+    prediction: str
+    inference_id: int
+
+
+class InferenceResponse(BaseModel):
+    id: int
+    sepal_length: float
+    sepal_width: float
+    petal_length: float
+    petal_width: float
+    predicted_species: str
+    created_at: str
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    # Create the log table once at startup (only if a DB is configured)
-    if DB_URL is not None and psycopg is not None:
-        with psycopg.connect(DB_URL) as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS inferences (
-                    id SERIAL PRIMARY KEY,
-                    features FLOAT8[] NOT NULL,
-                    prediction INT NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                )
-                """
-            )
+    # Compose starts the API only after PostgreSQL's health check succeeds.
+    Base.metadata.create_all(bind=engine)
     yield
 
 
-app = FastAPI(title="Iris API", lifespan=lifespan)
+app = FastAPI(
+    title="Iris Classifier API",
+    description=(
+        "Predict Iris species from four measurements in centimetres. "
+        "Every successful prediction is stored in PostgreSQL."
+    ),
+    version="1.0.0",
+    lifespan=lifespan,
+)
 
 
-class PredictRequest(BaseModel):
-    feature_array: list[float] = Field(
-        ...,
-        min_length=4,
-        max_length=4,
-        description=(
-            "Exactly 4 iris flower measurements in centimetres, in this order: "
-            "[0] sepal length (cm), [1] sepal width (cm), "
-            "[2] petal length (cm), [3] petal width (cm)."
-        ),
-        json_schema_extra={"example": [5.1, 3.5, 1.4, 0.2]},
+@app.get("/health", tags=["health"])
+def health(db: Annotated[Session, Depends(get_db)]):
+    """Health check that also confirms the database is reachable."""
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception as exc:  # pragma: no cover - depends on external DB state
+        raise HTTPException(status_code=503, detail="Database is unavailable") from exc
+    return {"status": "ok", "database": "connected"}
+
+
+@app.post("/predict", response_model=PredictionResponse, tags=["prediction"])
+def predict(
+    features: IrisFeatures,
+    db: Annotated[Session, Depends(get_db)],
+):
+    """Predict a species and persist the input and result."""
+    measurements = [[
+        features.sepal_length,
+        features.sepal_width,
+        features.petal_length,
+        features.petal_width,
+    ]]
+    class_index = int(_classifier.predict(measurements)[0])
+    predicted_species = _CLASS_NAMES[class_index]
+
+    record = InferenceRecord(
+        sepal_length=features.sepal_length,
+        sepal_width=features.sepal_width,
+        petal_length=features.petal_length,
+        petal_width=features.petal_width,
+        predicted_species=predicted_species,
+    )
+    try:
+        db.add(record)
+        db.commit()
+        db.refresh(record)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="Prediction could not be saved to the database",
+        ) from exc
+
+    return PredictionResponse(
+        prediction=predicted_species,
+        inference_id=record.id,
     )
 
 
-class PredictResponse(BaseModel):
-    prediction: dict[str, int | str] = Field(
-        ...,
-        description="Prediction result containing the class label and class name. The class label is an integer (0, 1, or 2) corresponding to the iris species, and the class name is a string representing the species name.",
+@app.get("/predictions", response_model=list[InferenceResponse], tags=["prediction"])
+def get_predictions(
+    db: Annotated[Session, Depends(get_db)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+):
+    """Return the most recent inference records (useful for verification)."""
+    records = (
+        db.query(InferenceRecord)
+        .order_by(desc(InferenceRecord.created_at), desc(InferenceRecord.id))
+        .limit(limit)
+        .all()
     )
-
-
-
-@app.post("/predict", response_model=PredictResponse)
-def predict(payload: PredictRequest):
-    # model.predict returns a 1-D array for a single sample -> [class_label]
-    prediction = model.predict([payload.feature_array]).tolist()
-
-    if DB_URL is not None and psycopg is not None:
-        # Log the inference (DB column is INT, so store the scalar label)
-        with psycopg.connect(DB_URL) as conn:
-            conn.execute(
-                "INSERT INTO inferences (features, prediction) VALUES (%s, %s)",
-                (payload.feature_array, prediction[0]),
-            )
-
-    return {"prediction": {
-        "class_id ": prediction[0],
-        "class_name": ["setosa", "versicolor", "virginica"][prediction[0]],
-    }}
+    return [
+        InferenceResponse(
+            id=row.id,
+            sepal_length=row.sepal_length,
+            sepal_width=row.sepal_width,
+            petal_length=row.petal_length,
+            petal_width=row.petal_width,
+            predicted_species=row.predicted_species,
+            created_at=row.created_at.isoformat(),
+        )
+        for row in records
+    ]
